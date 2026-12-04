@@ -67,13 +67,13 @@
     <!-- Global State & Logic -->
     <script>
         // --- Configuration ---
-        let GLOBAL_DATA = null;
         let GLOBAL_RETURNS = null;
         let STRATEGY_DATA = null;
         let STRESS_EVENTS = null;
         let INITIAL_INVESTMENT = 100000;
         let STATIC_RATIO = 1.0;
         let SELECTED_STRESS_INDEX = null;
+        const TRADING_DAYS_PER_YEAR = 252;
 
         // Added for dynamic labels
         let GLOBAL_PORTFOLIO_TICKER = "PORTFOLIO";
@@ -103,6 +103,29 @@
             return result;
         };
 
+        const parseTradingDate = (value) => {
+            const parts = /^(\d{1,2})\/(\d{1,2})\/(\d{2}|\d{4})$/.exec(value);
+            if (!parts) return null;
+
+            const [, month, day, yearText] = parts;
+            let year = Number(yearText);
+            if (yearText.length === 2) year += year < 50 ? 2000 : 1900;
+
+            const date = new Date(`${String(year).padStart(4, '0')}-${month.padStart(2, '0')}-${day.padStart(2, '0')}`);
+            return date.getUTCFullYear() === year && date.getUTCMonth() + 1 === Number(month) && date.getUTCDate() === Number(day)
+                ? date : null;
+        };
+
+        const parseClose = (value = '') => {
+            const number = value.replace(/^\$\s*/, '');
+            if (!/^\+?(?:\d+(?:\.\d*)?|\d{1,3}(?:,\d{3})+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i.test(number)) return null;
+
+            const price = Number(number.replaceAll(',', ''));
+            return Number.isFinite(price) && price > 0 ? price : null;
+        };
+
+        const formatTradingDate = (date) => date.toLocaleDateString(undefined, { timeZone: 'UTC' });
+
         const parseCSV = (text) => {
             const lines = text.trim().split('\n');
             if (lines.length < 2) return null;
@@ -121,38 +144,29 @@
                 GLOBAL_HEDGE_TICKER = hMatch ? hMatch[1] : "HEDGE";
             }
 
-            const data = [];
+            const data = new Map();
             for (let i = 1; i < lines.length; i++) {
-                // Use robust parser instead of simple split
                 const cols = parseCSVLine(lines[i]);
-                if (cols.length < 3) continue;
+                const date = parseTradingDate(cols[0]);
+                if (!date) continue;
 
-                const dateParts = cols[0].split('/');
-                if (dateParts.length !== 3) continue;
+                const closes = { portfolio: parseClose(cols[1]), hedge: parseClose(cols[2]) };
+                const dateKey = date.getTime();
+                const existing = data.get(dateKey);
+                if (!existing) {
+                    data.set(dateKey, { date, dateStr: cols[0], ...closes });
+                    continue;
+                }
 
-                const mm = dateParts[0].padStart(2, '0');
-                const dd = dateParts[1].padStart(2, '0');
-                let yy = parseInt(dateParts[2]);
-                const yyyy = yy < 50 ? 2000 + yy : 1900 + yy;
-
-                const isoString = `${yyyy}-${mm}-${dd}`;
-                const dateObj = new Date(isoString);
-
-                // Clean numeric values (remove quotes, dollar signs, and internal commas)
-                const cleanNum = (val) => parseFloat(val.replace(/[",\$]/g, ''));
-                const portfolioClose = cleanNum(cols[1]);
-                const hedgeClose = cleanNum(cols[2]);
-
-                if (!isNaN(portfolioClose) && !isNaN(hedgeClose) && !isNaN(dateObj.getTime())) {
-                    data.push({
-                        date: dateObj,
-                        dateStr: cols[0],
-                        portfolio: portfolioClose,
-                        hedge: hedgeClose
-                    });
+                for (const [instrument, close] of Object.entries(closes)) {
+                    if (close === null) continue;
+                    if (existing[instrument] !== null && existing[instrument] !== close) {
+                        throw new Error(`Conflicting closing prices for ${cols[0]}.`);
+                    }
+                    existing[instrument] = close;
                 }
             }
-            return data.sort((a, b) => a.date - b.date);
+            return [...data.values()].sort((a, b) => a.date - b.date);
         };
 
         const calculateReturns = (data) => {
@@ -161,25 +175,19 @@
                 const today = data[i];
                 const prev = data[i - 1];
 
-                // Explicitly check for finite, positive prices to avoid NaNs or infinite returns
-                const p_curr = today.portfolio;
-                const h_curr = today.hedge;
-                const p_prev = prev.portfolio;
-                const h_prev = prev.hedge;
+                // Keep explicitly missing sessions from becoming multi-session daily returns.
+                const prices = [today.portfolio, today.hedge, prev.portfolio, prev.hedge];
+                if (prices.some(price => !Number.isFinite(price) || price <= 0)) continue;
 
-                if (!Number.isFinite(p_curr) || p_curr <= 0 || !Number.isFinite(h_curr) || h_curr <= 0 ||
-                    !Number.isFinite(p_prev) || p_prev <= 0 || !Number.isFinite(h_prev) || h_prev <= 0) {
-                    continue;
-                }
-
-                const rPort = (p_curr - p_prev) / p_prev;
-                const rHedge = (h_curr - h_prev) / h_prev;
+                const rPort = (today.portfolio - prev.portfolio) / prev.portfolio;
+                const rHedge = (today.hedge - prev.hedge) / prev.hedge;
 
                 // Only push if results are valid numbers
                 if (Number.isFinite(rPort) && Number.isFinite(rHedge)) {
                     returns.push({
                         date: today.date,
                         dateStr: today.dateStr,
+                        previousDate: prev.date,
                         rPort,
                         rHedge
                     });
@@ -194,18 +202,23 @@
             // Beta Warmup: Indices < windowSize remain null to avoid lookahead bias.
             for (let i = windowSize; i < returns.length; i++) {
                 const windowData = returns.slice(i - windowSize, i);
+                const reference = windowData[0];
 
-                const meanPort = windowData.reduce((sum, d) => sum + d.rPort, 0) / windowSize;
-                const meanHedge = windowData.reduce((sum, d) => sum + d.rHedge, 0) / windowSize;
+                const meanPortChange = windowData.reduce((sum, d) => sum + (d.rPort - reference.rPort), 0) / windowSize;
+                const meanHedgeChange = windowData.reduce((sum, d) => sum + (d.rHedge - reference.rHedge), 0) / windowSize;
 
                 let cov = 0;
                 let varHedge = 0;
                 windowData.forEach(d => {
-                    cov += (d.rPort - meanPort) * (d.rHedge - meanHedge);
-                    varHedge += (d.rHedge - meanHedge) ** 2;
+                    const portDelta = d.rPort - reference.rPort - meanPortChange;
+                    const hedgeDelta = d.rHedge - reference.rHedge - meanHedgeChange;
+                    cov += portDelta * hedgeDelta;
+                    varHedge += hedgeDelta ** 2;
                 });
 
-                betas[i] = varHedge === 0 ? 0 : cov / varHedge;
+                const resolution = Number.EPSILON * Math.max(1, Math.abs(reference.rHedge));
+                const beta = cov / varHedge;
+                if (varHedge > windowSize * resolution ** 2 && Number.isFinite(beta)) betas[i] = beta;
             }
             return betas;
         };
@@ -220,17 +233,18 @@
             let peakDynamic = initialInvestment;
 
             return returns.map((day, idx) => {
-                const rUnhedged = day.rPort;
-                const rStatic = day.rPort - (staticRatio * day.rHedge);
+                // A nonpositive account cannot fund another day's target position.
+                const rUnhedged = navUnhedged > 0 ? day.rPort : null;
+                const rStatic = navStatic > 0 ? day.rPort - (staticRatio * day.rHedge) : null;
 
                 // Dynamic Alignment: rollingBetas[idx] uses information strictly available as of idx-1.
                 // During warmup period (idx < 60), dynamic hedge acts as unhedged.
-                const dailyBeta = rollingBetas[idx];
-                const rDynamic = dailyBeta === null ? rUnhedged : day.rPort - (dailyBeta * day.rHedge);
+                const dailyBeta = rollingBetas[idx] ?? 0;
+                const rDynamic = navDynamic > 0 ? day.rPort - (dailyBeta * day.rHedge) : null;
 
-                navUnhedged *= (1 + rUnhedged);
-                navStatic *= (1 + rStatic);
-                navDynamic *= (1 + rDynamic);
+                navUnhedged *= (1 + (rUnhedged ?? 0));
+                navStatic *= (1 + (rStatic ?? 0));
+                navDynamic *= (1 + (rDynamic ?? 0));
 
                 peakUnhedged = Math.max(peakUnhedged, navUnhedged);
                 peakStatic = Math.max(peakStatic, navStatic);
@@ -238,10 +252,10 @@
 
                 return {
                     date: day.date,
-                    displayDate: day.date.toLocaleDateString(),
-                    unhedged: parseFloat(navUnhedged.toFixed(2)),
-                    static: parseFloat(navStatic.toFixed(2)),
-                    dynamic: parseFloat(navDynamic.toFixed(2)),
+                    displayDate: formatTradingDate(day.date),
+                    unhedged: navUnhedged,
+                    static: navStatic,
+                    dynamic: navDynamic,
                     ddUnhedged: (navUnhedged / peakUnhedged) - 1,
                     ddStatic: (navStatic / peakStatic) - 1,
                     ddDynamic: (navDynamic / peakDynamic) - 1,
@@ -252,39 +266,47 @@
         };
 
         const calculateKPIs = (strategyData, initialInvestment) => {
-            const computeFor = (key, rKey) => {
-                const n = strategyData.length;
-                if (n <= 1) return { ret: '0%', vol: '0%', sharpe: '0.00', dd: '0%' };
+            const format = (value, digits, suffix = '') => value === null ? 'N/A' : `${value.toFixed(digits)}${suffix}`;
+            const computeFor = (key, returnKey, drawdownKey) => {
+                const count = strategyData.length;
+                const growth = count > 0 ? strategyData[count - 1][key] / initialInvestment : null;
+                const annualReturn = growth !== null && growth >= 0
+                    ? Math.expm1(Math.log(growth) * TRADING_DAYS_PER_YEAR / count) * 100 : null;
+                const retVal = Number.isFinite(annualReturn) ? annualReturn : null;
+                const ddVal = count > 0 ? strategyData.reduce((worst, day) => Math.min(worst, day[drawdownKey]), 0) * 100 : null;
 
-                const totalReturn = (strategyData[n - 1][key] / initialInvestment) - 1;
-                const annReturn = Math.pow(1 + totalReturn, 252 / n) - 1;
-
-                const meanR = strategyData.reduce((s, d) => s + d[rKey], 0) / n;
-                const variance = strategyData.reduce((s, d) => s + (d[rKey] - meanR) ** 2, 0) / (n - 1);
-                const annVol = Math.sqrt(variance) * Math.sqrt(252);
-
-                const maxDD = Math.min(...strategyData.map(d => d[`dd${key.charAt(0).toUpperCase() + key.slice(1)}`]));
+                let volVal = null;
+                let sharpe = null;
+                const dailyReturns = strategyData.map(day => day[returnKey]);
+                if (count > 1 && dailyReturns.every(Number.isFinite)) {
+                    const reference = dailyReturns[0];
+                    const meanChange = dailyReturns.reduce((sum, value) => sum + (value - reference), 0) / count;
+                    const variance = dailyReturns.reduce((sum, value) => sum + (value - reference - meanChange) ** 2, 0) / (count - 1);
+                    const dailyVol = Math.sqrt(variance);
+                    const resolution = Number.EPSILON * Math.max(1, Math.abs(reference));
+                    if (Number.isFinite(dailyVol)) {
+                        volVal = dailyVol <= resolution ? 0 : dailyVol * Math.sqrt(TRADING_DAYS_PER_YEAR) * 100;
+                        if (volVal > 0) sharpe = (reference + meanChange) / dailyVol * Math.sqrt(TRADING_DAYS_PER_YEAR);
+                    }
+                }
 
                 return {
-                    ret: (annReturn * 100).toFixed(1) + '%',
-                    retVal: annReturn * 100,
-                    vol: (annVol * 100).toFixed(1) + '%',
-                    volVal: annVol * 100,
-                    sharpe: (annVol === 0 ? 0 : annReturn / annVol).toFixed(2),
-                    dd: (maxDD * 100).toFixed(1) + '%',
-                    ddVal: maxDD * 100
+                    ret: format(retVal, 1, '%'), retVal,
+                    vol: format(volVal, 1, '%'), volVal,
+                    sharpe: format(sharpe, 2),
+                    dd: format(ddVal, 1, '%'), ddVal
                 };
             };
 
             return {
-                unhedged: computeFor('unhedged', 'rUnhedged'),
-                static: computeFor('static', 'rStatic'),
-                dynamic: computeFor('dynamic', 'rDynamic')
+                unhedged: computeFor('unhedged', 'rUnhedged', 'ddUnhedged'),
+                static: computeFor('static', 'rStatic', 'ddStatic'),
+                dynamic: computeFor('dynamic', 'rDynamic', 'ddDynamic')
             };
         };
 
         const getStressEvents = (strategyData) => {
-            return [...strategyData]
+            return strategyData.filter(day => Number.isFinite(day.rUnhedged))
                 .sort((a, b) => a.rUnhedged - b.rUnhedged)
                 .slice(0, 5);
         };
@@ -292,8 +314,8 @@
         const getMonthlyReturns = (returns) => {
             const monthsMap = {};
             returns.forEach(r => {
-                const k = `${r.date.getFullYear()}-${String(r.date.getMonth() + 1).padStart(2, '0')}`;
-                if (!monthsMap[k]) monthsMap[k] = 1.0;
+                const k = `${r.date.getUTCFullYear()}-${String(r.date.getUTCMonth() + 1).padStart(2, '0')}`;
+                if (monthsMap[k] === undefined) monthsMap[k] = 1.0;
                 monthsMap[k] *= (1 + r.rPort);
             });
             const pivot = {};
@@ -307,20 +329,8 @@
 
         const getMonthlyBoxPlotData = (returns) => {
             const monthNames = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
-            const calendarMonthly = {};
-            returns.forEach(r => {
-                const key = `${r.date.getFullYear()}-${r.date.getMonth()}`;
-                if (calendarMonthly[key] === undefined) calendarMonthly[key] = 1.0;
-                calendarMonthly[key] *= (1 + r.rPort);
-            });
-            const groupedByMonthIndex = {};
-            Object.entries(calendarMonthly).forEach(([key, val]) => {
-                const mIndex = key.split('-')[1];
-                if (!groupedByMonthIndex[mIndex]) groupedByMonthIndex[mIndex] = [];
-                groupedByMonthIndex[mIndex].push((val - 1) * 100);
-            });
-            const quantile = (arr, q) => {
-                const sorted = [...arr].sort((a, b) => a - b);
+            const years = Object.values(getMonthlyReturns(returns));
+            const quantile = (sorted, q) => {
                 const pos = (sorted.length - 1) * q;
                 const base = Math.floor(pos);
                 const rest = pos - base;
@@ -330,32 +340,33 @@
                     return sorted[base];
                 }
             };
-            return Object.entries(groupedByMonthIndex).map(([mIdx, vals]) => {
-                const sorted = [...vals].sort((a, b) => a - b);
-                return {
-                    month: monthNames[parseInt(mIdx)],
+            return monthNames.flatMap((month, index) => {
+                const sorted = years.map(year => year[index]).filter(value => value !== null).sort((a, b) => a - b);
+                if (sorted.length === 0) return [];
+                return [{
+                    month,
                     min: sorted[0],
                     max: sorted[sorted.length - 1],
                     q1: quantile(sorted, 0.25),
                     median: quantile(sorted, 0.5),
                     q3: quantile(sorted, 0.75)
-                };
-            }).sort((a, b) => monthNames.indexOf(a.month) - monthNames.indexOf(b.month));
+                }];
+            });
         };
 
         const getHistogramData = (returns) => {
-            const values = returns.map(r => r.rPort * 100);
+            const values = returns.map(r => r.rPort * 100).filter(Number.isFinite);
             if (values.length === 0) return [];
-            const min = Math.floor(Math.min(...values));
-            const max = Math.ceil(Math.max(...values));
-            const binSize = 0.5;
-            const bins = {};
-            for (let i = min; i <= max; i += binSize) bins[i.toFixed(1)] = 0;
-            values.forEach(v => {
-                const binKey = (Math.floor(v / binSize) * binSize).toFixed(1);
-                if (bins[binKey] !== undefined) bins[binKey]++;
-            });
-            return Object.entries(bins).map(([range, count]) => ({ range, count, val: parseFloat(range) })).sort((a, b) => a.val - b.val);
+            const min = Math.floor(values.reduce((lowest, value) => Math.min(lowest, value), Infinity));
+            const max = Math.ceil(values.reduce((highest, value) => Math.max(highest, value), -Infinity));
+            // Keep half-point bins for ordinary ranges and a bounded number for extreme returns.
+            const resolution = Math.max(Math.abs(min), Math.abs(max)) * Number.EPSILON;
+            const binSize = Math.ceil(Math.max(0.5, (max - min) / 500, resolution) * 2) / 2;
+            const firstBin = Math.floor(min / binSize);
+            const lastBin = Math.floor(max / binSize);
+            const counts = new Array(lastBin - firstBin + 1).fill(0);
+            values.forEach(value => counts[Math.floor(value / binSize) - firstBin]++);
+            return counts.map((count, index) => ({ range: ((firstBin + index) * binSize).toFixed(1), count }));
         };
 
         function downloadChart(canvasId, fileName) {
@@ -411,8 +422,9 @@
         }
 
         async function fetchYahooFinanceData(ticker, startDate, endDate) {
-            const period1 = Math.floor(new Date(startDate).getTime() / 1000);
-            const period2 = Math.floor(new Date(endDate).getTime() / 1000) + 86400; // Add 1 day to include end date
+            // A session can begin on the preceding or following UTC date.
+            const period1 = Math.floor(new Date(startDate).getTime() / 1000) - 86400;
+            const period2 = Math.floor(new Date(endDate).getTime() / 1000) + 2 * 86400;
 
             // Use the chart API which is publicly accessible (unlike the download endpoint which requires auth)
             const yahooUrl = `https://query1.finance.yahoo.com/v8/finance/chart/${ticker.toUpperCase()}?period1=${period1}&period2=${period2}&interval=1d&events=history`;
@@ -444,26 +456,35 @@
                 throw new Error(`No historical data available for ${ticker} in the specified date range.`);
             }
 
-            // Convert timestamps to dates and pair with close prices
+            const dateOptions = { year: 'numeric', month: '2-digit', day: '2-digit', timeZone: result.meta?.exchangeTimezoneName || 'UTC' };
+            let dateFormatter;
+            try {
+                dateFormatter = new Intl.DateTimeFormat('en-US', dateOptions);
+            } catch {
+                dateFormatter = new Intl.DateTimeFormat('en-US', { ...dateOptions, timeZone: 'UTC' });
+            }
+
+            // Use the exchange's session date and preserve any session with a missing close.
             const data = [];
             for (let i = 0; i < timestamps.length; i++) {
                 const date = new Date(timestamps[i] * 1000);
-                const closePrice = closes[i];
+                if (!Number.isFinite(timestamps[i]) || !Number.isFinite(date.getTime())) continue;
+                const parts = dateFormatter.formatToParts(date);
+                const part = (type) => parts.find(value => value.type === type).value;
+                const session = `${part('year').padStart(4, '0')}-${part('month')}-${part('day')}`;
+                if (session < startDate || session > endDate) continue;
 
-                if (closePrice !== null && closePrice !== undefined && !isNaN(closePrice)) {
-                    // Format as YYYY-MM-DD
-                    const dateStr = date.toISOString().split('T')[0];
-                    data.push({ date: dateStr, close: closePrice });
-                }
+                const close = closes[i];
+                data.push({ date: session, close: Number.isFinite(close) && close > 0 ? close : null });
             }
 
             return data;
         }
 
-        function formatDateToMMDDYY(isoDate) {
+        function formatCSVDate(isoDate) {
             const [year, month, day] = isoDate.split('-');
-            const yy = year.slice(-2);
-            return `${parseInt(month)}/${parseInt(day)}/${yy}`;
+            const displayYear = Number(year) >= 1950 && Number(year) < 2050 ? year.slice(-2) : year;
+            return `${Number(month)}/${Number(day)}/${displayYear}`;
         }
 
         function showTickerError(message) {
@@ -525,10 +546,10 @@
                     fetchYahooFinanceData(hedgeTicker, fromDate, toDate)
                 ]);
 
-                if (portfolioData.length === 0) {
+                if (!portfolioData.some(day => day.close !== null)) {
                     throw new Error(`No data returned for ${portfolioTicker}. Check the ticker symbol.`);
                 }
-                if (hedgeData.length === 0) {
+                if (!hedgeData.some(day => day.close !== null)) {
                     throw new Error(`No data returned for ${hedgeTicker}. Check the ticker symbol.`);
                 }
 
@@ -546,9 +567,9 @@
                 // Build CSV content
                 const headers = `Date,PortfolioClose (${portfolioTicker}),HedgeClose (${hedgeTicker})`;
                 const rows = allDates.map(date => {
-                    const portfolioClose = portfolioMap[date] !== undefined ? portfolioMap[date] : '';
-                    const hedgeClose = hedgeMap[date] !== undefined ? hedgeMap[date] : '';
-                    return `${formatDateToMMDDYY(date)},${portfolioClose},${hedgeClose}`;
+                    const portfolioClose = portfolioMap[date] ?? '';
+                    const hedgeClose = hedgeMap[date] ?? '';
+                    return `${formatCSVDate(date)},${portfolioClose},${hedgeClose}`;
                 });
 
                 const csvContent = [headers, ...rows].join('\n');
@@ -570,7 +591,6 @@
         }
 
         function resetApp() {
-            GLOBAL_DATA = null;
             GLOBAL_RETURNS = null;
             STRATEGY_DATA = null;
             STRESS_EVENTS = null;
@@ -584,6 +604,8 @@
             document.getElementById('view-upload').classList.remove('hidden');
             document.getElementById('csvFile').value = '';
             document.getElementById('investInput').value = 100000;
+            document.getElementById('drill-empty').classList.remove('hidden');
+            document.getElementById('chartDrillDown').classList.add('hidden');
         }
 
         window.addEventListener('DOMContentLoaded', () => {
@@ -850,7 +872,7 @@
                     <!-- Histogram -->
                     <div class="bg-white p-6 rounded-xl border border-slate-200 shadow-sm">
                         <div class="flex justify-between items-center mb-6">
-                            <h3 class="text-sm font-semibold text-slate-500">Daily Return Histogram (Fat Tails)</h3>
+                            <h3 class="text-sm font-semibold text-slate-500">Daily Return Histogram</h3>
                             <button onclick="downloadChart('chartHistogram', 'Daily_Histogram')"
                                 class="p-1 text-slate-400 hover:text-indigo-600 transition" title="Download Chart">
                                 <i data-lucide="download" class="w-4 h-4"></i>
@@ -906,7 +928,7 @@
                     </div>
                     <!-- Small UI Note regarding beta warmup -->
                     <div class="text-[10px] text-indigo-400 pl-8 italic">
-                        Note: Dynamic hedge starts after 60 trading days (beta warmup). Until then it matches Unhedged.
+                        Note: The dynamic hedge uses the previous 60 daily returns. It applies no hedge when beta is unavailable.
                     </div>
                 </div>
 
@@ -999,7 +1021,7 @@
                                     <tr>
                                         <th class="p-4">Date</th>
                                         <th class="p-4">Unhedged Return</th>
-                                        <th class="p-4">Hedge Impact</th>
+                                        <th class="p-4">Static Hedge Impact (pp)</th>
                                         <th class="p-4">Static Result</th>
                                         <th class="p-4">Dynamic Result</th>
                                     </tr>
@@ -1020,7 +1042,7 @@
                         <div id="drill-chart-container" class="flex-1 h-48 relative">
                             <div id="drill-empty"
                                 class="absolute inset-0 flex items-center justify-center text-slate-400 text-xs text-center p-8 border-2 border-dashed border-slate-100 rounded-lg">
-                                Select a crash event from the table to see how the hedge performed before and after the
+                                Select an event from the table to see how the hedge performed before and after the
                                 shock.
                             </div>
                             <canvas id="chartDrillDown" class="hidden"></canvas>
@@ -1034,43 +1056,52 @@
 
     <!-- MAIN APP LOGIC -->
     <script>
+        const ratioSlider = document.getElementById('ratioSlider');
+
         document.getElementById('csvFile').addEventListener('change', function (e) {
             const file = e.target.files[0];
             if (!file) return;
             const reader = new FileReader();
             reader.onload = (evt) => {
-                const parsed = parseCSV(evt.target.result);
-                if (parsed && parsed.length > 0) {
-                    GLOBAL_DATA = parsed;
-                    GLOBAL_RETURNS = calculateReturns(parsed);
+                try {
+                    const parsed = parseCSV(evt.target.result);
+                    const returns = calculateReturns(parsed ?? []);
+                    if (returns.length === 0) {
+                        throw new Error('CSV needs two consecutive rows with valid closing prices for both instruments.');
+                    }
+                    GLOBAL_RETURNS = returns;
                     document.getElementById('view-upload').classList.add('hidden');
                     document.getElementById('view-investment').classList.remove('hidden');
-                } else {
-                    alert('Invalid CSV format. Ensure Date, Portfolio, and Hedge columns exist.');
+                } catch (error) {
+                    alert(error.message);
+                    e.target.value = '';
                 }
             };
             reader.readAsText(file);
         });
 
         function startDashboard() {
-            INITIAL_INVESTMENT = parseFloat(document.getElementById('investInput').value) || 100000;
+            const investment = Number(document.getElementById('investInput').value);
+            if (!Number.isFinite(investment) || investment <= 0) {
+                alert('Enter an initial investment greater than zero.');
+                return;
+            }
+            INITIAL_INVESTMENT = investment;
             document.getElementById('view-investment').classList.add('hidden');
             document.getElementById('view-dashboard').classList.remove('hidden');
 
             document.getElementById('display-invest').textContent = `$${INITIAL_INVESTMENT.toLocaleString()}`;
-            document.getElementById('display-days').textContent = `${GLOBAL_DATA.length} days`;
+            const count = GLOBAL_RETURNS.length;
+            document.getElementById('display-days').textContent = `${count} daily ${count === 1 ? 'return' : 'returns'}`;
 
             renderStaticVisuals();
-            updateStrategy(1.0);
+            ratioSlider.value = ratioSlider.defaultValue;
+            updateStrategy(Number(ratioSlider.value));
 
             if (typeof lucide !== 'undefined') lucide.createIcons();
         }
 
-        document.getElementById('ratioSlider').addEventListener('input', (e) => {
-            const val = parseFloat(e.target.value);
-            document.getElementById('ratioDisplay').textContent = val.toFixed(2) + 'x';
-            updateStrategy(val);
-        });
+        ratioSlider.addEventListener('input', (event) => updateStrategy(Number(event.target.value)));
 
         function renderStaticVisuals() {
             renderHeatmap();
@@ -1138,7 +1169,7 @@
                         },
                         {
                             type: 'scatter',
-                            label: 'Extreme Gain (Max)',
+                            label: 'Maximum Return',
                             data: data.map(d => d.max),
                             backgroundColor: '#10b981',
                             pointStyle: 'circle',
@@ -1147,7 +1178,7 @@
                         },
                         {
                             type: 'scatter',
-                            label: 'Extreme Loss (Min)',
+                            label: 'Minimum Return',
                             data: data.map(d => d.min),
                             backgroundColor: '#f43f5e',
                             pointStyle: 'circle',
@@ -1212,9 +1243,7 @@
             const labels = GLOBAL_RETURNS.map(r => r.dateStr).slice(90);
             const ctx = document.getElementById('chartBeta').getContext('2d');
 
-            // Edge-case safety for maxBeta calculation
-            const validBetas = slicedBetas.filter(b => b !== null);
-            const maxBeta = validBetas.length > 0 ? Math.max(...validBetas) : 2.0;
+            const maxBeta = slicedBetas.reduce((highest, beta) => beta === null ? highest : Math.max(highest, beta), 1.2);
 
             if (charts.beta) charts.beta.destroy();
             charts.beta = new Chart(ctx, {
@@ -1240,6 +1269,7 @@
                             annotations: {
                                 highBetaZone: {
                                     type: 'box',
+                                    display: maxBeta > 1.2,
                                     yMin: 1.2,
                                     yMax: maxBeta * 1.05,
                                     backgroundColor: 'rgba(244, 63, 94, 0.1)',
@@ -1265,25 +1295,48 @@
 
         function updateStrategy(ratio) {
             STATIC_RATIO = ratio;
+            document.getElementById('ratioDisplay').textContent = `${ratio.toFixed(2)}x`;
             const rollingBetas = calculateRollingBeta(GLOBAL_RETURNS, 60);
             STRATEGY_DATA = calculateStrategyPerformance(GLOBAL_RETURNS, rollingBetas, ratio, INITIAL_INVESTMENT);
             STRESS_EVENTS = getStressEvents(STRATEGY_DATA);
             const kpis = calculateKPIs(STRATEGY_DATA, INITIAL_INVESTMENT);
+            const chartData = getStrategyChartData(STRATEGY_DATA);
 
             updateKPICards(kpis, ratio);
-            renderPerformanceChart(STRATEGY_DATA);
-            renderDrawdownChart(STRATEGY_DATA);
+            renderPerformanceChart(chartData);
+            renderDrawdownChart(chartData);
             renderStressTable();
 
             if (SELECTED_STRESS_INDEX !== null) renderDrillDown(SELECTED_STRESS_INDEX);
+            updateStrategyInsight(kpis, ratio);
+        }
 
-            const volReduction = (1 - (kpis.static.volVal / kpis.unhedged.volVal)) * 100;
-            const returnCost = (kpis.unhedged.retVal - kpis.static.retVal);
+        function updateStrategyInsight(kpis, ratio) {
+            const baselineVol = kpis.unhedged.volVal;
+            const hedgeVol = kpis.static.volVal;
+            let volatility = 'has no comparable volatility estimate';
+            if (baselineVol !== null && hedgeVol !== null) {
+                if (baselineVol === hedgeVol) {
+                    volatility = 'leaves volatility unchanged';
+                } else if (baselineVol === 0) {
+                    volatility = `increases volatility from 0.0% to <strong>${kpis.static.vol}</strong>`;
+                } else {
+                    const change = (hedgeVol - baselineVol) / baselineVol * 100;
+                    volatility = `${change > 0 ? 'increases' : 'reduces'} volatility by <strong>${Math.abs(change).toFixed(1)}%</strong>`;
+                }
+            }
+            const baselineReturn = kpis.unhedged.retVal;
+            const hedgeReturn = kpis.static.retVal;
+            const returnChange = baselineReturn === null || hedgeReturn === null ? null : hedgeReturn - baselineReturn;
+            const annualReturnChange = returnChange === null ? 'N/A' : `${returnChange > 0 ? '+' : ''}${returnChange.toFixed(1)} pp`;
+            const drawdownChange = kpis.static.ddVal - kpis.unhedged.ddVal;
+            const drawdown = drawdownChange === 0 ? 'Max drawdown is unchanged.'
+                : `Max drawdown is <strong>${Math.abs(drawdownChange).toFixed(1)} pp</strong> ${drawdownChange > 0 ? 'shallower' : 'deeper'}.`;
+
             document.getElementById('dynamicInsight').innerHTML = `
-                <strong>Insight:</strong> At <strong>${ratio.toFixed(2)}x</strong> ratio, static hedge 
-                reduces volatility by <span class="font-bold">${volReduction.toFixed(1)}%</span>. 
-                "Cost": <strong>${returnCost.toFixed(1)}%</strong> in ann. returns.
-                ${kpis.static.ddVal > -15 ? "Excellent protection." : "Drawdown still significant."}
+                <strong>Insight:</strong> At <strong>${ratio.toFixed(2)}x</strong> ratio, static hedge ${volatility}.
+                Ann. return change: <strong>${annualReturnChange}</strong>.
+                ${drawdown}
             `;
         }
 
@@ -1297,7 +1350,7 @@
                     <div class="space-y-4">
                         <div class="flex justify-between items-baseline">
                             <span class="text-slate-600 text-sm">Ann. Return</span>
-                            <span class="text-xl font-bold ${parseFloat(data.ret) >= 0 ? 'text-emerald-600' : 'text-red-600'}">${data.ret}</span>
+                            <span class="text-xl font-bold ${data.retVal === null ? 'text-slate-700' : data.retVal >= 0 ? 'text-emerald-600' : 'text-red-600'}">${data.ret}</span>
                         </div>
                         <div class="flex justify-between items-baseline">
                             <span class="text-slate-600 text-sm">Max Drawdown</span>
@@ -1319,19 +1372,40 @@
                 makeCard("Dynamic Hedge (Beta)", kpis.dynamic, false);
         }
 
-        function renderPerformanceChart(data) {
+        function getInitialStrategyPoint() {
+            return {
+                displayDate: formatTradingDate(GLOBAL_RETURNS[0].previousDate),
+                unhedged: INITIAL_INVESTMENT, static: INITIAL_INVESTMENT, dynamic: INITIAL_INVESTMENT,
+                ddUnhedged: 0, ddStatic: 0, ddDynamic: 0
+            };
+        }
+
+        function getStrategyChartData(data) {
+            const step = Math.ceil(data.length / 500);
+            const included = new Set([data.length - 1]);
+            for (const key of ['unhedged', 'static', 'dynamic']) {
+                const low = data.reduce((lowest, day, index) => day[key] < data[lowest][key] ? index : lowest, 0);
+                const high = data.reduce((highest, day, index) => day[key] > data[highest][key] ? index : highest, 0);
+                included.add(low).add(high);
+            }
+            for (const key of ['ddUnhedged', 'ddStatic', 'ddDynamic']) {
+                const trough = data.reduce((lowest, day, index) => day[key] < data[lowest][key] ? index : lowest, 0);
+                included.add(trough);
+            }
+            return [getInitialStrategyPoint(), ...data.filter((_, index) => index % step === 0 || included.has(index))];
+        }
+
+        function renderPerformanceChart(points) {
             if (charts.perf) charts.perf.destroy();
             const ctx = document.getElementById('chartPerformance').getContext('2d');
-            const step = Math.ceil(data.length / 500);
-            const d = data.filter((_, i) => i % step === 0);
             charts.perf = new Chart(ctx, {
                 type: 'line',
                 data: {
-                    labels: d.map(x => x.displayDate),
+                    labels: points.map(x => x.displayDate),
                     datasets: [
-                        { label: 'Unhedged', data: d.map(x => x.unhedged), borderColor: '#3b82f6', borderWidth: 2, pointRadius: 0, tension: 0.1 },
-                        { label: `Static (${STATIC_RATIO}x)`, data: d.map(x => x.static), borderColor: '#10b981', borderWidth: 2, pointRadius: 0, tension: 0.1 },
-                        { label: 'Dynamic (Beta)', data: d.map(x => x.dynamic), borderColor: '#8b5cf6', borderWidth: 2, borderDash: [5, 5], pointRadius: 0, tension: 0.1 }
+                        { label: 'Unhedged', data: points.map(x => x.unhedged), borderColor: '#3b82f6', borderWidth: 2, pointRadius: 0, tension: 0.1 },
+                        { label: `Static (${STATIC_RATIO}x)`, data: points.map(x => x.static), borderColor: '#10b981', borderWidth: 2, pointRadius: 0, tension: 0.1 },
+                        { label: 'Dynamic (Beta)', data: points.map(x => x.dynamic), borderColor: '#8b5cf6', borderWidth: 2, borderDash: [5, 5], pointRadius: 0, tension: 0.1 }
                     ]
                 },
                 options: {
@@ -1342,35 +1416,37 @@
             });
         }
 
-        function renderDrawdownChart(data) {
+        function renderDrawdownChart(points) {
             if (charts.dd1) charts.dd1.destroy();
             if (charts.dd2) charts.dd2.destroy();
             if (charts.dd3) charts.dd3.destroy();
-            const step = Math.ceil(data.length / 500);
-            const d = data.filter((_, i) => i % step === 0);
             const commonOptions = {
                 responsive: true, maintainAspectRatio: false, plugins: { legend: { display: false } },
                 elements: { point: { radius: 0, hitRadius: 10 } }, layout: { padding: { left: 0, right: 10, top: 5, bottom: 5 } }
             };
-            const allValues = [...d.map(x => x.ddUnhedged * 100), ...d.map(x => x.ddStatic * 100), ...d.map(x => x.ddDynamic * 100)];
+            const labels = points.map(x => x.displayDate);
+            const unhedged = points.map(x => x.ddUnhedged * 100);
+            const staticHedge = points.map(x => x.ddStatic * 100);
+            const dynamicHedge = points.map(x => x.ddDynamic * 100);
+            const allValues = [...unhedged, ...staticHedge, ...dynamicHedge];
             const minVal = Math.min(...allValues);
-            const yAxisConfig = { min: minVal, max: 0, ticks: { callback: v => v + '%', font: { size: 9 }, maxTicksLimit: 4 }, grid: { drawBorder: false } };
+            const yAxisConfig = { min: minVal < 0 ? minVal : -1, max: 0, ticks: { callback: v => v + '%', font: { size: 9 }, maxTicksLimit: 4 }, grid: { drawBorder: false } };
 
             charts.dd1 = new Chart(document.getElementById('ddChart1').getContext('2d'), {
                 type: 'line',
-                data: { labels: d.map(x => x.displayDate), datasets: [{ data: d.map(x => x.ddUnhedged * 100), borderColor: 'transparent', backgroundColor: '#e2e8f0', fill: true, borderWidth: 0 }] },
+                data: { labels, datasets: [{ data: unhedged, borderColor: 'transparent', backgroundColor: '#e2e8f0', fill: true, borderWidth: 0 }] },
                 options: { ...commonOptions, scales: { x: { display: false }, y: yAxisConfig } }
             });
 
             charts.dd2 = new Chart(document.getElementById('ddChart2').getContext('2d'), {
                 type: 'line',
-                data: { labels: d.map(x => x.displayDate), datasets: [{ data: d.map(x => x.ddUnhedged * 100), borderColor: 'transparent', backgroundColor: '#e2e8f0', fill: true, borderWidth: 0, pointRadius: 0 }, { data: d.map(x => x.ddStatic * 100), borderColor: '#10b981', borderWidth: 2, fill: false }] },
+                data: { labels, datasets: [{ data: unhedged, borderColor: 'transparent', backgroundColor: '#e2e8f0', fill: true, borderWidth: 0, pointRadius: 0 }, { data: staticHedge, borderColor: '#10b981', borderWidth: 2, fill: false }] },
                 options: { ...commonOptions, scales: { x: { display: false }, y: yAxisConfig } }
             });
 
             charts.dd3 = new Chart(document.getElementById('ddChart3').getContext('2d'), {
                 type: 'line',
-                data: { labels: d.map(x => x.displayDate), datasets: [{ data: d.map(x => x.ddUnhedged * 100), borderColor: 'transparent', backgroundColor: '#e2e8f0', fill: true, borderWidth: 0, pointRadius: 0 }, { data: d.map(x => x.ddDynamic * 100), borderColor: '#8b5cf6', borderWidth: 2, fill: false }] },
+                data: { labels, datasets: [{ data: unhedged, borderColor: 'transparent', backgroundColor: '#e2e8f0', fill: true, borderWidth: 0, pointRadius: 0 }, { data: dynamicHedge, borderColor: '#8b5cf6', borderWidth: 2, fill: false }] },
                 options: { ...commonOptions, scales: { x: { ticks: { maxTicksLimit: 6, maxRotation: 0, autoSkip: true, font: { size: 10 } }, grid: { display: false } }, y: yAxisConfig }, layout: { padding: { bottom: 10, right: 10 } } }
             });
         }
@@ -1378,17 +1454,23 @@
         function renderStressTable() {
             const tbody = document.getElementById('stress-table-body');
             tbody.innerHTML = '';
-            STRESS_EVENTS.forEach((day, i) => {
-                const saved = day.rStatic - day.rUnhedged;
+            const resultCell = (value, extraClass = '') => {
+                const color = value === null || value === 0 ? 'text-slate-600' : value > 0 ? 'text-emerald-600' : 'text-rose-600';
+                return `<td class="p-4 ${extraClass} ${color}">${value === null ? 'N/A' : `${(value * 100).toFixed(2)}%`}</td>`;
+            };
+            STRESS_EVENTS.forEach(day => {
+                const impact = day.rStatic === null ? null : (day.rStatic - day.rUnhedged) * 100;
+                const impactText = impact === null ? 'N/A' : `${impact > 0 ? '+' : ''}${impact.toFixed(2)} pp`;
+                const impactColor = impact === null || impact === 0 ? 'text-slate-600' : impact > 0 ? 'text-emerald-600' : 'text-rose-600';
                 const tr = document.createElement('tr');
                 tr.className = `cursor-pointer transition hover:bg-slate-50 border-b border-slate-50 ${SELECTED_STRESS_INDEX === day.originalIndex ? 'selected-row' : ''}`;
                 tr.onclick = () => renderDrillDown(day.originalIndex);
                 tr.innerHTML = `
                     <td class="p-4 font-mono text-slate-600">${day.displayDate}</td>
-                    <td class="p-4 text-rose-600 font-bold">${(day.rUnhedged * 100).toFixed(2)}%</td>
-                    <td class="p-4 text-emerald-600">+${(saved * 100).toFixed(2)}%</td>
-                    <td class="p-4 font-bold ${day.rStatic >= 0 ? 'text-emerald-600' : 'text-rose-600'}">${(day.rStatic * 100).toFixed(2)}%</td>
-                    <td class="p-4 ${day.rDynamic >= 0 ? 'text-emerald-600' : 'text-rose-600'}">${(day.rDynamic * 100).toFixed(2)}%</td>
+                    ${resultCell(day.rUnhedged, 'font-bold')}
+                    <td class="p-4 ${impactColor}">${impactText}</td>
+                    ${resultCell(day.rStatic, 'font-bold')}
+                    ${resultCell(day.rDynamic)}
                 `;
                 tbody.appendChild(tr);
             });
@@ -1402,16 +1484,24 @@
             const centerIdx = originalIndex;
             const start = Math.max(0, centerIdx - 10);
             const end = Math.min(STRATEGY_DATA.length, centerIdx + 11);
-            const slice = STRATEGY_DATA.slice(start, end);
-            const baseUnhedged = slice[0].unhedged;
-            const baseStatic = slice[0].static;
-            const baseDynamic = slice[0].dynamic;
-            const rebased = slice.map(d => ({ displayDate: d.displayDate, unhedged: (d.unhedged / baseUnhedged) * 100, static: (d.static / baseStatic) * 100, dynamic: (d.dynamic / baseDynamic) * 100 }));
+            const baseline = {
+                ...(STRATEGY_DATA[start - 1] ?? getInitialStrategyPoint()),
+                displayDate: formatTradingDate(GLOBAL_RETURNS[start].previousDate)
+            };
+            const points = [baseline, ...STRATEGY_DATA.slice(start, end)];
+            const indexed = (key) => points.map(day => baseline[key] > 0 ? (day[key] / baseline[key]) * 100 : null);
             if (charts.drill) charts.drill.destroy();
             charts.drill = new Chart(document.getElementById('chartDrillDown').getContext('2d'), {
                 type: 'line',
-                data: { labels: rebased.map(d => d.displayDate), datasets: [{ label: 'Unhedged', data: rebased.map(d => d.unhedged), borderColor: '#f43f5e', borderWidth: 2, pointRadius: 1 }, { label: 'Static', data: rebased.map(d => d.static), borderColor: '#10b981', borderWidth: 2, pointRadius: 1 }, { label: 'Dynamic', data: rebased.map(d => d.dynamic), borderColor: '#8b5cf6', borderWidth: 2, pointRadius: 1 }] },
-                options: { responsive: true, maintainAspectRatio: false, plugins: { legend: { display: true, labels: { boxWidth: 10, font: { size: 10 } } }, annotation: { annotations: { line1: { type: 'line', scaleID: 'x', value: STRATEGY_DATA[centerIdx].displayDate, borderColor: 'orange', borderWidth: 1, borderDash: [5, 5], label: { content: 'Crash Day', display: true, position: 'start', font: { size: 9 } } } } } }, scales: { x: { ticks: { display: false } }, y: { ticks: { font: { size: 10 } } } } }
+                data: {
+                    labels: points.map(day => day.displayDate),
+                    datasets: [
+                        { label: 'Unhedged', data: indexed('unhedged'), borderColor: '#f43f5e', borderWidth: 2, pointRadius: 1 },
+                        { label: 'Static', data: indexed('static'), borderColor: '#10b981', borderWidth: 2, pointRadius: 1 },
+                        { label: 'Dynamic', data: indexed('dynamic'), borderColor: '#8b5cf6', borderWidth: 2, pointRadius: 1 }
+                    ]
+                },
+                options: { responsive: true, maintainAspectRatio: false, plugins: { legend: { display: true, labels: { boxWidth: 10, font: { size: 10 } } }, annotation: { annotations: { line1: { type: 'line', scaleID: 'x', value: STRATEGY_DATA[centerIdx].displayDate, borderColor: 'orange', borderWidth: 1, borderDash: [5, 5], label: { content: 'Event Day', display: true, position: 'start', font: { size: 9 } } } } } }, scales: { x: { ticks: { display: false } }, y: { ticks: { font: { size: 10 } } } } }
             });
         }
     </script>
